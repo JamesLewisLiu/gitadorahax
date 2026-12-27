@@ -1,0 +1,608 @@
+#include "imagefs.hpp"
+
+#include <inttypes.h>
+
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <unordered_set>
+
+#include "3rd_party/lodepng.h"
+#include "3rd_party/md5.h"
+#include "3rd_party/rapidxml_print.hpp"
+#include "3rd_party/stb_dxt.h"
+
+#include "avs.hpp"
+#include "log.hpp"
+#include "modpath_handler.hpp"
+#include "texture_packer.hpp"
+#include "utils.hpp"
+
+enum img_format {
+    ARGB8888REV,
+    DXT5,
+    UNSUPPORTED_FORMAT,
+};
+
+enum compress_type {
+    NONE,
+    AVSLZ,
+    UNSUPPORTED_COMPRESS,
+};
+
+typedef struct image {
+    istring name;
+    std::string name_md5;
+    img_format format;
+    compress_type compression;
+    NormPath ifs_mod_path;
+    int width;
+    int height;
+    istring cache_folder() const { return config.get_cache_folder() / ifs_mod_path; }
+    istring cache_file() const { return cache_folder() / name_md5; };
+} image_t;
+
+typedef struct afp {
+    NormPath mod_path;
+} afp_t;
+
+// ifs_textures["data/graphics/ver04/logo.ifs/tex/4f754d4f424f092637a49a5527ece9bb"] will be "konami"
+static std::map<istring, std::shared_ptr<image_t>> ifs_textures;
+static std::mutex ifs_textures_mtx;
+
+static std::map<istring, std::shared_ptr<afp_t>> afp_md5_names;
+static std::mutex afp_md5_names_mtx;
+
+void rapidxml_dump_to_file(const std::filesystem::path& path, const rapidxml::xml_document<>& xml) {
+    // this is 3x faster than writing directly to the output file
+    std::string s;
+    print(std::back_inserter(s), xml, rapidxml::print_no_indenting);
+
+    write_bytes(path, s);
+}
+
+#define FMT_4U16(arr)                                                                              \
+    "%" PRIu16 " %" PRIu16 " %" PRIu16 " %" PRIu16, (arr)[0], (arr)[1], (arr)[2], (arr)[3]
+#define FMT_2U16(arr) "%" PRIu16 " %" PRIu16, (arr)[0], (arr)[1]
+
+rapidxml::xml_node<>* allocate_node_and_attrib(rapidxml::xml_document<>* doc, const char* node_name,
+    const char* node_value, const char* attr_name, const char* attr_value) {
+    auto node = doc->allocate_node(rapidxml::node_element, node_name, node_value);
+    node->append_attribute(doc->allocate_attribute(attr_name, attr_value));
+    return node;
+}
+
+bool add_images_to_list(std::unordered_set<istring>& extra_pngs,
+    rapidxml::xml_node<>* texturelist_node, NormPath const& ifs_path, NormPath const& ifs_mod_path,
+    compress_type compress) {
+    Timer timer;
+    std::vector<Bitmap> textures;
+
+    for (auto it = extra_pngs.begin(); it != extra_pngs.end(); ++it) {
+        log_verbose("New image: {}", *it);
+
+        auto png_tex = *it + ".png";
+        auto png_loc = find_first_modfile(ifs_mod_path / png_tex);
+        if (!png_loc)
+            png_loc = find_first_modfile(ifs_mod_path / "tex" / png_tex);
+        if (!png_loc)
+            continue;
+
+        std::ifstream f(png_loc->c_str(), std::ios::binary);
+        if (!f) // shouldn't happen but check anyway
+            continue;
+
+        unsigned char header[33] = {};
+        // this may read fewer bytes than expected but lodepng will die later anyway
+        f.read(reinterpret_cast<char*>(header), sizeof(header));
+
+        unsigned width, height;
+        LodePNGState state = {};
+        if (lodepng_inspect(&width, &height, &state, header, sizeof(header))) {
+            log_warning("couldn't inspect png");
+            continue;
+        }
+
+        textures.emplace_back(*it, width, height);
+    }
+
+    Timer pack_timer;
+    std::vector<Packer> packed_textures;
+    if (!pack_textures(textures, packed_textures)) {
+        log_warning("Couldn't pack textures :(");
+        return false;
+    }
+    log_misc("Texture packing {}", pack_timer.elapsed());
+
+    // because the property API, being
+    // a) written by Konami
+    // b) not documented since lol DLLs
+    // is absolutely garbage to work with for merging XMLs, we use rapidxml instead
+    // thus I hope my sanity is restored.
+
+    auto document = texturelist_node->document();
+    for (unsigned int i = 0; i < packed_textures.size(); i++) {
+        Packer& canvas = packed_textures[i];
+        char tex_name[8];
+        snprintf(tex_name, 8, "ctex%03d", i);
+        auto canvas_node = document->allocate_node(rapidxml::node_element, "texture");
+        texturelist_node->append_node(canvas_node);
+        canvas_node->append_attribute(document->allocate_attribute("format", "argb8888rev"));
+        canvas_node->append_attribute(document->allocate_attribute("mag_filter", "nearest"));
+        canvas_node->append_attribute(document->allocate_attribute("min_filter", "nearest"));
+        canvas_node->append_attribute(
+            document->allocate_attribute("name", document->allocate_string(tex_name)));
+        canvas_node->append_attribute(document->allocate_attribute("wrap_s", "clamp"));
+        canvas_node->append_attribute(document->allocate_attribute("wrap_t", "clamp"));
+
+        char tmp[64];
+
+        uint16_t size[2] = {(uint16_t)canvas.width, (uint16_t)canvas.height};
+
+        snprintf(tmp, sizeof(tmp), FMT_2U16(size));
+        canvas_node->append_node(allocate_node_and_attrib(
+            document, "size", document->allocate_string(tmp), "__type", "2u16"));
+
+        for (unsigned int j = 0; j < canvas.bitmaps.size(); j++) {
+            Bitmap& texture = canvas.bitmaps[j];
+            auto tex_node   = document->allocate_node(rapidxml::node_element, "image");
+            canvas_node->append_node(tex_node);
+            tex_node->append_attribute(document->allocate_attribute(
+                "name", document->allocate_string(texture.name.c_str())));
+
+            uint16_t coords[4];
+            coords[0] = texture.packX * 2;
+            coords[1] = (texture.packX + texture.width) * 2;
+            coords[2] = texture.packY * 2;
+            coords[3] = (texture.packY + texture.height) * 2;
+            snprintf(tmp, sizeof(tmp), FMT_4U16(coords));
+            tex_node->append_node(allocate_node_and_attrib(
+                document, "imgrect", document->allocate_string(tmp), "__type", "4u16"));
+            coords[0] += 2;
+            coords[1] -= 2;
+            coords[2] += 2;
+            coords[3] -= 2;
+            snprintf(tmp, sizeof(tmp), FMT_4U16(coords));
+            tex_node->append_node(allocate_node_and_attrib(
+                document, "uvrect", document->allocate_string(tmp), "__type", "4u16"));
+
+            image_t image_info;
+            image_info.name = texture.name;
+            MD5 md5;
+            image_info.name_md5     = md5(texture.name.downcast_ref());
+            image_info.format       = ARGB8888REV;
+            image_info.compression  = compress;
+            image_info.ifs_mod_path = ifs_mod_path;
+            image_info.width        = texture.width;
+            image_info.height       = texture.height;
+
+            auto md5_path = ifs_path / "tex" / image_info.name_md5;
+            std::lock_guard lock(ifs_textures_mtx);
+            ifs_textures[md5_path] = std::make_shared<image_t>(std::move(image_info));
+        }
+    }
+
+    log_misc("Texture extend total time {}", timer.elapsed());
+    return true;
+}
+
+void parse_texturelist(HookFile& file) {
+    bool prop_was_rewritten = false;
+
+    // get a reasonable base path
+    auto ifs_path = file.norm_path;
+    // truncate
+    ifs_path.resize(ifs_path.size() - strlen("/tex/texturelist.xml"));
+    // log_misc("Reading ifs {}", ifs_path);
+    auto ifs_mod_path = ifs_path;
+    ifs_mod_path.replace_suffix_foreach_path_component(".ifs", "_ifs");
+
+    if (!find_first_modfolder(ifs_mod_path)) {
+        log_verbose("mod folder doesn't exist, skipping");
+        return;
+    }
+
+    // open the correct file
+    auto path_to_open = file.get_path_to_open();
+    rapidxml::xml_document<> texturelist;
+    auto success = rapidxml_from_avs_filepath(path_to_open.c_str(), texturelist, texturelist);
+    if (!success)
+        return;
+
+    auto texturelist_node = texturelist.first_node("texturelist");
+
+    if (!texturelist_node) {
+        log_warning("texlist has no texturelist node");
+        return;
+    }
+
+    auto extra_pngs = list_pngs(ifs_mod_path);
+
+    auto compress = NONE;
+    rapidxml::xml_attribute<>* compress_node;
+    if ((compress_node = texturelist_node->first_attribute("compress"))) {
+        if (!_stricmp(compress_node->value(), "avslz")) {
+            compress = AVSLZ;
+        } else {
+            compress = UNSUPPORTED_COMPRESS;
+        }
+    }
+
+    for (auto texture = texturelist_node->first_node("texture"); texture;
+        texture       = texture->next_sibling("texture")) {
+
+        auto format = texture->first_attribute("format");
+        if (!format) {
+            log_warning("Texture missing format {}", path_to_open);
+            continue;
+        }
+
+        //<size __type="2u16">128 128</size>
+        auto size = texture->first_node("size");
+        if (!size) {
+            log_warning("Texture missing size {}", path_to_open);
+            continue;
+        }
+
+        auto format_type = UNSUPPORTED_FORMAT;
+        if (!_stricmp(format->value(), "argb8888rev")) {
+            format_type = ARGB8888REV;
+        } else if (!_stricmp(format->value(), "dxt5")) {
+            format_type = DXT5;
+        }
+
+        for (auto image = texture->first_node("image"); image;
+            image       = image->next_sibling("image")) {
+            auto name = image->first_attribute("name");
+            if (!name) {
+                log_warning("Texture missing name {}", path_to_open);
+                continue;
+            }
+
+            uint16_t dimensions[4];
+            auto imgrect = image->first_node("imgrect");
+            auto uvrect  = image->first_node("uvrect");
+            if (!imgrect || !uvrect) {
+                log_warning("Texture missing dimensions {}", path_to_open);
+                continue;
+            }
+
+            // it's a 4u16
+            sscanf(imgrect->value(), "%" SCNu16 " %" SCNu16 " %" SCNu16 " %" SCNu16, &dimensions[0],
+                &dimensions[1], &dimensions[2], &dimensions[3]);
+
+            // log_misc("Image '{}' compress {} format {}", name->value(), compress, format_type);
+            image_t image_info;
+            image_info.name = name->value();
+            MD5 md5;
+            image_info.name_md5     = md5(name->value());
+            image_info.format       = format_type;
+            image_info.compression  = compress;
+            image_info.ifs_mod_path = ifs_mod_path;
+            image_info.width        = (dimensions[1] - dimensions[0]) / 2;
+            image_info.height       = (dimensions[3] - dimensions[2]) / 2;
+
+            extra_pngs.erase(image_info.name);
+
+            auto md5_path = ifs_path / "tex" / image_info.name_md5;
+            std::lock_guard lock(ifs_textures_mtx);
+            ifs_textures[md5_path] = std::make_shared<image_t>(std::move(image_info));
+        }
+    }
+
+    log_verbose("{} added PNGs", extra_pngs.size());
+    if (extra_pngs.size() > 0) {
+        if (add_images_to_list(extra_pngs, texturelist_node, ifs_path, ifs_mod_path, compress))
+            prop_was_rewritten = true;
+    }
+
+    if (prop_was_rewritten) {
+        auto outfolder = config.get_cache_folder() / ifs_mod_path;
+        if (!mkdir_p(outfolder)) {
+            log_warning("Couldn't create cache folder");
+        }
+        auto outfile = outfolder / "texturelist.xml";
+        rapidxml_dump_to_file(outfile, texturelist);
+        file.mod_path = outfile;
+    }
+}
+
+bool cache_texture(istring const& png_path, image_t const& tex) {
+    auto cache_path = tex.cache_folder();
+    if (!mkdir_p(cache_path)) {
+        log_warning("Couldn't create texture cache folder");
+        return false;
+    }
+
+    auto cache_file = tex.cache_file();
+    auto cache_time = file_time(cache_file);
+    auto png_time   = file_time(png_path);
+
+    // the cache is fresh, don't do the same work twice
+#ifndef ALWAYS_CACHE
+    if (cache_time > cache_time.min() && cache_time >= dll_time && cache_time >= png_time) {
+        return true;
+    }
+#endif
+
+    // make the cache
+    unsigned error;
+    std::vector<uint8_t> image;
+    unsigned width, height; // TODO use these to check against xml
+
+    error = lodepng::decode(image, width, height, png_path.downcast_ref(), LCT_RGBA);
+    if (error) {
+        log_warning("can't load png {}: {}\n", error, lodepng_error_text(error));
+        return false;
+    }
+
+    if ((int)width != tex.width || (int)height != tex.height) {
+        log_warning("Loaded png ({}x{}) doesn't match texturelist.xml ({}x{}), ignoring", width,
+            height, tex.width, tex.height);
+        return false;
+    }
+
+    switch (tex.format) {
+        case ARGB8888REV:
+            for (size_t i = 0; i < image.size(); i += 4) {
+                // swap r and b
+                std::swap(image[i], image[i + 2]);
+            }
+            break;
+        case DXT5: {
+            std::vector<uint8_t> dxt5_image(image.size() / 4);
+            rygCompress(dxt5_image.data(), image.data(), width, height, 1);
+            image = std::move(dxt5_image);
+
+            // the data has swapped endianness for every WORD
+            for (size_t i = 0; i < image.size(); i += 2) {
+                std::swap(image[i], image[i + 1]);
+            }
+
+            // write_bytes("dxt_debug.bin", {dxt5_image, dxt5_size});
+            break;
+        }
+        default:
+            break;
+    }
+    auto uncompressed_size = image.size();
+
+    if (tex.compression == AVSLZ) {
+        auto compressed = lz_compress(image);
+        if (!compressed) {
+            log_warning("Couldn't compress");
+            return false;
+        }
+        image = std::move(*compressed);
+    }
+
+    FILE* cache = fopen(cache_file.c_str(), "wb");
+    if (!cache) {
+        log_warning("can't open cache for writing");
+        return false;
+    }
+    if (tex.compression == AVSLZ) {
+        uint32_t uncomp_sz = _byteswap_ulong((uint32_t)uncompressed_size);
+        uint32_t comp_sz   = _byteswap_ulong((uint32_t)image.size());
+        fwrite(&uncomp_sz, 4, 1, cache);
+        fwrite(&comp_sz, 4, 1, cache);
+    }
+    fwrite(image.data(), 1, image.size(), cache);
+    fclose(cache);
+    return true;
+}
+
+void parse_afplist(HookFile& file) {
+    // get a reasonable base path
+    auto ifs_path = file.norm_path;
+    // truncate
+    ifs_path.resize(ifs_path.size() - strlen("/tex/afplist.xml"));
+    // log_misc("Reading ifs {}", ifs_path);
+    auto ifs_mod_path = ifs_path;
+    ifs_mod_path.replace_suffix_foreach_path_component(".ifs", "_ifs");
+
+    if (!find_first_modfolder(ifs_mod_path)) {
+        // hide this print - the texturelist.xml will catch it
+        // log_verbose("mod folder doesn't exist, skipping");
+        return;
+    }
+
+    // open the correct file
+    auto path_to_open = file.get_path_to_open();
+    rapidxml::xml_document<> afplist;
+    auto success = rapidxml_from_avs_filepath(path_to_open.c_str(), afplist, afplist);
+    if (!success)
+        return;
+
+    auto afplist_node = afplist.first_node("afplist");
+
+    if (!afplist_node) {
+        log_warning("afplist has no afplist node");
+        return;
+    }
+
+    int mapped = 0;
+
+    for (auto afp = afplist_node->first_node("afp"); afp; afp = afp->next_sibling("afp")) {
+
+        auto name = afp->first_attribute("name");
+        if (!name) {
+            log_warning("AFP missing name {}", path_to_open);
+            continue;
+        }
+
+        // <geo __type="u16" __count="5">5 8 11 16 19</geo>
+        auto geo = afp->first_node("geo");
+        if (!geo) {
+            log_warning("AFP missing geo {}", path_to_open);
+            continue;
+        }
+
+        auto add_mapping = [&](std::string folder, std::string file) {
+            auto md5_path           = ifs_path / folder / MD5()(file);
+            afp_md5_names[md5_path] = std::make_shared<afp_t>(afp_t{
+                .mod_path = ifs_mod_path / folder / file,
+            });
+            mapped++;
+            // log_info("AFP {} -> {}", md5_path, ifs_mod_path + folder + file);
+        };
+
+        std::lock_guard lock(afp_md5_names_mtx);
+
+        add_mapping("afp", name->value());
+        add_mapping("afp/bsi", name->value());
+
+        // iterate geos
+        std::string index;
+        std::stringstream ss(geo->value());
+        while (ss >> index) {
+            add_mapping("geo", std::string(name->value()) + "_shape" + index);
+        }
+    }
+
+    log_verbose("Mapped {} AFP filenames", mapped);
+}
+
+std::optional<std::tuple<istring, std::shared_ptr<image_t>>> lookup_png_from_md5(HookFile& file) {
+    std::unique_lock lock(ifs_textures_mtx);
+    auto tex_search = ifs_textures.find(file.norm_path);
+    if (tex_search == ifs_textures.end()) {
+        return std::nullopt;
+    }
+
+    //log_misc("Mapped file {} is found!", norm_path);
+    auto tex = tex_search->second;
+    lock.unlock(); // is it safe to unlock this early? Time will tell...
+
+    // remove the /tex/, it's nicer to navigate
+    auto png_name = tex->name + ".png";
+    auto png_path = find_first_modfile(tex->ifs_mod_path / png_name);
+    if (!png_path) {
+        // but maybe they used it anyway
+        png_path = find_first_modfile(tex->ifs_mod_path / "tex" / png_name);
+        if (!png_path)
+            return std::nullopt;
+    }
+
+    return std::make_tuple(*png_path, tex);
+}
+
+void handle_texture(HookFile& file) {
+    auto lookup = lookup_png_from_md5(file);
+    if (!lookup)
+        return;
+
+    auto& [png_path, tex] = *lookup;
+
+    if (tex->compression == UNSUPPORTED_COMPRESS) {
+        log_warning("Unsupported compression for {}", png_path);
+        return;
+    }
+    if (tex->format == UNSUPPORTED_FORMAT) {
+        log_warning("Unsupported texture format for {}", png_path);
+        return;
+    }
+
+    log_verbose("Mapped file {} found!", png_path);
+    if (cache_texture(png_path, *tex)) {
+        file.mod_path = tex->cache_file();
+    }
+    return;
+}
+
+std::optional<istring> lookup_afp_from_md5(HookFile& file) {
+    std::unique_lock lock(afp_md5_names_mtx);
+    auto afp_search = afp_md5_names.find(file.norm_path);
+    if (afp_search == afp_md5_names.end()) {
+        return std::nullopt;
+    }
+
+    //log_misc("Mapped file {} is found!", norm_path);
+    auto afp = afp_search->second;
+    lock.unlock(); // is it safe to unlock this early? Time will tell...
+
+    return find_first_modfile(afp->mod_path);
+}
+
+void handle_afp(HookFile& file) {
+    auto lookup = lookup_afp_from_md5(file);
+    if (!lookup)
+        return;
+
+    log_verbose("Mapped file {} found!", *lookup);
+    file.mod_path = *lookup;
+    return;
+}
+
+void merge_xmls(HookFile& file) {
+    Timer timer;
+    rapidxml::xml_document<> merged_xml;
+
+    auto merge_path = file.norm_path;
+    merge_path.replace_suffix(".xml", ".merged.xml");
+    auto to_merge = find_all_modfile(merge_path);
+    if (to_merge.size() == 0) {
+        // handle merging XML inside .ifs
+        merge_path.replace_suffix_foreach_path_component(".ifs", "_ifs");
+        to_merge = find_all_modfile(merge_path);
+
+        // nothing to do...
+        if (to_merge.size() == 0)
+            return;
+    }
+
+    auto starting     = file.get_path_to_open();
+    auto out          = config.get_cache_folder() / file.norm_path;
+    auto cache_hasher = CacheHasher(out + ".hashed");
+
+    cache_hasher.add(starting); // don't forget to take the input into account
+    log_info("Merging into {}", starting);
+    for (auto& path : to_merge) {
+        log_info("  {}", path);
+        cache_hasher.add(path);
+    }
+    cache_hasher.finish();
+
+    // no need to merge - timestamps all up to date, dll not newer, files haven't been deleted
+    if (cache_hasher.matches()) {
+        log_info("Merged XML up to date");
+        file.mod_path = out;
+        return;
+    }
+
+    auto first_result = rapidxml_from_avs_filepath(starting.c_str(), merged_xml, merged_xml);
+    if (!first_result) {
+        log_warning("Couldn't merge (can't load first xml {})", starting);
+        return;
+    }
+
+    for (auto& path : to_merge) {
+        rapidxml::xml_document<> rapid_to_merge;
+        auto merge_load_result =
+            rapidxml_from_avs_filepath(path.c_str(), rapid_to_merge, merged_xml);
+        if (!merge_load_result) {
+            log_warning("Couldn't merge (can't load xml) {}", path);
+            return;
+        }
+
+        // toplevel nodes include doc declaration and mdb node
+        // getting the last node grabs the mdb node
+        // document -> mdb entry -> music entry
+        for (rapidxml::xml_node<>* node = rapid_to_merge.last_node()->first_node(); node;
+            node                        = node->next_sibling()) {
+            merged_xml.last_node()->append_node(merged_xml.clone_node(node));
+        }
+    }
+
+    if (!mkdir_p(std::filesystem::path(out).parent_path())) {
+        log_warning("Couldn't create merged cache folder");
+    }
+
+    rapidxml_dump_to_file(out, merged_xml);
+    cache_hasher.commit();
+    file.mod_path = out;
+
+    log_misc("Merge took {}", timer.elapsed());
+}
